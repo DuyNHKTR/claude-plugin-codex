@@ -32,7 +32,9 @@ const DEFAULT_REVIEW_MAX_TURNS = 1;
 const DEFAULT_MONITOR_INTERVAL_MS = 30000;
 const DEFAULT_MONITOR_CHECKS = 20;
 const DEFAULT_STALE_AFTER_MS = 120000;
-const DEFAULT_CLAUDE_EFFORT = "xhigh";
+// Upstream's default. Override per-install with CLAUDE_COMPANION_EFFORT when a
+// project pins a different effort level, rather than passing --effort every call.
+const DEFAULT_CLAUDE_EFFORT = process.env.CLAUDE_COMPANION_EFFORT || "xhigh";
 const SUPPORTED_MAJOR = 2;
 
 function parseArgs(argv) {

@@ -537,6 +537,30 @@ console.error("unsupported"); process.exit(2);
   assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "effort=xhigh");
 });
 
+test("CLAUDE_COMPANION_EFFORT overrides the default effort", () => {
+  const fake = makeFakeClaude(`
+const args = process.argv.slice(2);
+if (args.includes("-p")) {
+  console.log("effort=" + args[args.indexOf("--effort") + 1]);
+  process.exit(0);
+}
+console.error("unsupported"); process.exit(2);
+`);
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
+  const stdout = execFileSync(process.execPath, [companion.pathname, "advise", "check architecture", "--json"], {
+    env: {
+      ...process.env,
+      PATH: `${fake.dir}:${process.env.PATH}`,
+      CLAUDE_COMPANION_STATE_ROOT: stateRoot,
+      CLAUDE_COMPANION_EFFORT: "high"
+    },
+    cwd: stateRoot,
+    encoding: "utf8"
+  });
+
+  assert.equal(JSON.parse(stdout).output, "effort=high");
+});
+
 test("background advise refuses project MCP config unless explicitly allowed", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
