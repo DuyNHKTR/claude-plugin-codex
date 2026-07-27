@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -145,6 +145,8 @@ export function buildClaudeArgs(options) {
     maxTurns = 3,
     write = false,
     resumeSessionId = null,
+    sessionId = null,
+    forkSession = false,
     model = null,
     effort = null,
     allowMcp = false,
@@ -161,6 +163,17 @@ export function buildClaudeArgs(options) {
   const args = [];
   if (resumeSessionId) {
     args.push("--resume", resumeSessionId);
+    if (forkSession) {
+      // Claude refuses to resume a session a background agent still holds, so
+      // branch off a copy instead.
+      args.push("--fork-session");
+    }
+  }
+  if (sessionId && (!resumeSessionId || forkSession)) {
+    // Assign the session id up front so the job can be resumed later. Text
+    // output carries no envelope, so there is nothing to parse it back out of.
+    // A fork mints a new id, and naming it keeps the chain resumable.
+    args.push("--session-id", sessionId);
   }
   args.push("-p", prompt);
   args.push("--output-format", outputFormat);
@@ -224,6 +237,53 @@ export function buildBackgroundArgs({
 export function parseBackgroundLaunch(stdout) {
   const text = String(stdout || "");
   return text.match(/backgrounded\s+.\s+([a-zA-Z0-9_-]+)/)?.[1] ?? null;
+}
+
+export function newSessionId() {
+  return randomUUID();
+}
+
+export function parseAgentsJson(raw) {
+  const text = String(raw || "").trim();
+  if (!text.startsWith("[")) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * `claude --bg` manages its own session id and prints only a short handle.
+ * `claude -p --resume` requires the full UUID, so map one to the other through
+ * the agent listing. Match on the name we launched with; fall back to handle.
+ */
+export function resolveBackgroundSessionId(agents, { name = null, handle = null } = {}) {
+  const list = Array.isArray(agents) ? agents : [];
+  const byName = name ? list.find((agent) => agent?.name === name) : null;
+  const byHandle = handle ? list.find((agent) => agent?.id === handle) : null;
+  return (byName ?? byHandle)?.sessionId ?? null;
+}
+
+export function agentStateForSession(agents, sessionId) {
+  if (!sessionId) {
+    return null;
+  }
+  const list = Array.isArray(agents) ? agents : [];
+  const agent = list.find((item) => item?.sessionId === sessionId || item?.id === sessionId);
+  if (!agent) {
+    return null;
+  }
+  return {
+    id: agent.id ?? null,
+    name: agent.name ?? null,
+    status: agent.status ?? null,
+    state: agent.state ?? null,
+    live: agent.state !== "done" && agent.status !== "idle"
+  };
 }
 
 function assertString(value, field) {

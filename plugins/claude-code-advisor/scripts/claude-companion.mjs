@@ -6,14 +6,18 @@ import path from "node:path";
 import process from "node:process";
 
 import {
+  agentStateForSession,
   buildBackgroundArgs,
   buildClaudeArgs,
   buildReviewPrompt,
   generateJobId,
   loadState,
+  newSessionId,
+  parseAgentsJson,
   parseClaudeJsonResult,
   parseBackgroundLaunch,
   renderHuman,
+  resolveBackgroundSessionId,
   resolveStateDir,
   resolveStateRoot,
   resolveWorkspaceIndexDir,
@@ -221,6 +225,30 @@ function runClaude(args, options = {}) {
   };
 }
 
+function listClaudeAgents(ctx, options = {}) {
+  try {
+    const result = runClaude(["agents", "--json"], {
+      cwd: ctx?.cwd,
+      timeoutMs: Number(options["timeout-ms"] || 10000)
+    });
+    return result.status === 0 ? parseAgentsJson(result.stdout) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Claude refuses to resume a session in place while a background agent owns it
+ * -- including one that has already finished, as long as it is still listed.
+ * Those have to be forked. Sessions started in the foreground resume directly.
+ */
+function needsSessionFork(ctx, sessionId, options = {}) {
+  if (!sessionId) {
+    return false;
+  }
+  return Boolean(agentStateForSession(listClaudeAgents(ctx, options), sessionId));
+}
+
 function isTimeoutError(error) {
   return /timed out after \d+ms/i.test(String(error?.message || error || ""));
 }
@@ -397,6 +425,9 @@ function runForeground(ctx, kind, prompt, options = {}) {
   const job = createJob(ctx, kind, { write: options.write, summary: prompt.slice(0, 100) });
   ctx.state = persistContext(ctx, upsertJob(ctx.state, job));
   const resume = options.resume ? selectResumeCandidate(ctx.state.jobs.filter((item) => item.id !== job.id), process.env, options) : null;
+  const forkSession = needsSessionFork(ctx, resume?.claudeSessionId, options);
+  // A fork gets a fresh id; keep it as the job's session so the chain continues.
+  const sessionId = resume?.claudeSessionId && !forkSession ? resume.claudeSessionId : newSessionId();
   const args = buildClaudeArgs({
     mode: kind,
     prompt,
@@ -404,6 +435,8 @@ function runForeground(ctx, kind, prompt, options = {}) {
     maxTurns: Number(options.maxTurns || DEFAULT_TASK_MAX_TURNS),
     write: Boolean(options.write),
     resumeSessionId: resume?.claudeSessionId ?? null,
+    sessionId,
+    forkSession,
     model: options.model || null,
     effort: options.effort || DEFAULT_CLAUDE_EFFORT,
     allowMcp: Boolean(options["allow-mcp"]),
@@ -442,7 +475,9 @@ function runForeground(ctx, kind, prompt, options = {}) {
     status,
     stdout: result.stdout,
     stderr: result.stderr,
-    claudeSessionId: resume?.claudeSessionId ?? null,
+    // A failed run may never have created the session, so do not offer it as a
+    // resume candidate; a later --resume would point at nothing.
+    claudeSessionId: status === "completed" ? sessionId : null,
     result: result.status === 0 ? result.stdout.trim() : resultWithMaxTurnHint(result)
   });
 }
@@ -467,12 +502,19 @@ function runBackground(ctx, kind, prompt, options = {}) {
   if (result.status !== 0) {
     throw new Error(result.stderr || result.stdout || "Claude background launch failed.");
   }
-  const claudeSessionId = parseBackgroundLaunch(result.stdout);
-  if (!claudeSessionId) {
+  const handle = parseBackgroundLaunch(result.stdout);
+  if (!handle) {
     throw new Error(`Could not parse Claude background session id from output:\n${result.stdout}`);
   }
+  // The banner only carries a short handle; --resume needs the full UUID.
+  const claudeSessionId =
+    resolveBackgroundSessionId(listClaudeAgents(ctx, options), {
+      name: `codex-${job.id}`,
+      handle
+    }) ?? handle;
   const next = completeJob(ctx, job, {
     status: "running",
+    claudeAgentHandle: handle,
     claudeSessionId,
     stdout: result.stdout,
     result: options.fallbackMessage ? `${options.fallbackMessage}\nClaude session: ${claudeSessionId}` : result.stdout.trim(),
@@ -580,17 +622,23 @@ function readLiveStatus(job, options = {}) {
     };
   }
   const timeoutMs = Number(options["timeout-ms"] || 10000);
-  const logs = runClaude(["logs", job.claudeSessionId], { timeoutMs });
-  const agents = runClaude(["agents"], { timeoutMs });
+  const logHandle = job.claudeAgentHandle || job.claudeSessionId;
+  const logs = runClaude(["logs", logHandle], { timeoutMs });
+  const agents = runClaude(["agents", "--json"], { timeoutMs });
+  const agentList = agents.status === 0 ? parseAgentsJson(agents.stdout) : [];
   const agentsOutput = stripTerminalControl(`${agents.stdout || ""}${agents.stderr || ""}`);
   const logsOutput = stripTerminalControl(`${logs.stdout || ""}${logs.stderr || ""}`);
   const meaningfulLogLines = extractMeaningfulLogLines(logsOutput);
-  const completed = isCompletedLogOutput(logsOutput);
+  // The agent listing is authoritative about liveness; log scraping only ever
+  // guessed at it. Fall back to the old heuristic when the agent is gone.
+  const agent = agentStateForSession(agentList, job.claudeSessionId) ?? agentStateForSession(agentList, logHandle);
+  const completed = agent ? !agent.live : isCompletedLogOutput(logsOutput);
   return {
     checkedAt: new Date().toISOString(),
     jobId: job.id,
     claudeSessionId: job.claudeSessionId,
-    active: logs.status === 0 && !completed,
+    agentState: agent,
+    active: agent ? agent.live : logs.status === 0 && !completed,
     completed,
     available: logs.status === 0 || agents.status === 0,
     logs: {

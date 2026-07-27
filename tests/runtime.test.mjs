@@ -5,12 +5,16 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  agentStateForSession,
   buildBackgroundArgs,
   buildClaudeArgs,
   buildReviewPrompt,
   loadState,
+  newSessionId,
+  parseAgentsJson,
   parseBackgroundLaunch,
   parseClaudeJsonResult,
+  resolveBackgroundSessionId,
   resolveStateDir,
   selectResumeCandidate,
   validateReviewPayload
@@ -229,4 +233,89 @@ test("buildReviewPrompt includes git context and JSON-only contract", () => {
 test("loadState tolerates missing state files", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-plugin-codex-test-"));
   assert.deepEqual(loadState(dir), { version: 1, jobs: [], capabilities: null });
+});
+
+test("newSessionId returns a resumable UUID", () => {
+  const id = newSessionId();
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.notEqual(id, newSessionId());
+});
+
+test("buildClaudeArgs assigns a session id so the run can be resumed later", () => {
+  const args = buildClaudeArgs({
+    mode: "rescue",
+    prompt: "task",
+    sessionId: "11111111-2222-3333-4444-555555555555"
+  });
+
+  const index = args.indexOf("--session-id");
+  assert.notEqual(index, -1);
+  assert.equal(args[index + 1], "11111111-2222-3333-4444-555555555555");
+  assert.equal(args.includes("--resume"), false);
+});
+
+test("buildClaudeArgs resumes in place without minting a new session id", () => {
+  const args = buildClaudeArgs({
+    mode: "rescue",
+    prompt: "task",
+    resumeSessionId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    sessionId: "11111111-2222-3333-4444-555555555555"
+  });
+
+  assert.equal(args[args.indexOf("--resume") + 1], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  assert.equal(args.includes("--session-id"), false);
+  assert.equal(args.includes("--fork-session"), false);
+});
+
+test("buildClaudeArgs forks under a caller-chosen id when the session is held", () => {
+  const args = buildClaudeArgs({
+    mode: "rescue",
+    prompt: "task",
+    resumeSessionId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    sessionId: "11111111-2222-3333-4444-555555555555",
+    forkSession: true
+  });
+
+  assert.equal(args[args.indexOf("--resume") + 1], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  assert.equal(args.includes("--fork-session"), true);
+  assert.equal(args[args.indexOf("--session-id") + 1], "11111111-2222-3333-4444-555555555555");
+});
+
+test("parseAgentsJson tolerates non-JSON and non-array output", () => {
+  assert.deepEqual(parseAgentsJson(""), []);
+  assert.deepEqual(parseAgentsJson("no agents running"), []);
+  assert.deepEqual(parseAgentsJson("[not json"), []);
+  assert.deepEqual(parseAgentsJson('{"id":"x"}'), []);
+  assert.deepEqual(parseAgentsJson('[{"id":"x"}]'), [{ id: "x" }]);
+});
+
+test("resolveBackgroundSessionId maps a short handle to the full session UUID", () => {
+  const agents = [
+    { id: "deadbeef", sessionId: "deadbeef-0000-0000-0000-000000000000", name: "codex-rescue-1" },
+    { id: "feedface", sessionId: "feedface-1111-1111-1111-111111111111", name: "unrelated" }
+  ];
+
+  assert.equal(
+    resolveBackgroundSessionId(agents, { name: "codex-rescue-1", handle: "feedface" }),
+    "deadbeef-0000-0000-0000-000000000000"
+  );
+  assert.equal(
+    resolveBackgroundSessionId(agents, { handle: "feedface" }),
+    "feedface-1111-1111-1111-111111111111"
+  );
+  assert.equal(resolveBackgroundSessionId(agents, { name: "missing" }), null);
+  assert.equal(resolveBackgroundSessionId(null, { handle: "deadbeef" }), null);
+});
+
+test("agentStateForSession reports liveness for the owning background agent", () => {
+  const agents = [
+    { id: "aaaa1111", sessionId: "aaaa1111-0000-0000-0000-000000000000", state: "working", status: "busy" },
+    { id: "bbbb2222", sessionId: "bbbb2222-0000-0000-0000-000000000000", state: "done", status: "idle" }
+  ];
+
+  assert.equal(agentStateForSession(agents, "aaaa1111-0000-0000-0000-000000000000").live, true);
+  assert.equal(agentStateForSession(agents, "bbbb2222-0000-0000-0000-000000000000").live, false);
+  assert.equal(agentStateForSession(agents, "bbbb2222").live, false);
+  assert.equal(agentStateForSession(agents, "unknown-session"), null);
+  assert.equal(agentStateForSession(agents, null), null);
 });
