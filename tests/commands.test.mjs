@@ -521,6 +521,47 @@ console.error("unsupported"); process.exit(2);
   assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "effort=xhigh");
 });
 
+test("rescue refuses to guess resume-vs-fresh once a session exists", () => {
+  const fake = makeFakeClaude(`
+const args = process.argv.slice(2);
+if (args.includes("-p")) { console.log("ok"); process.exit(0); }
+console.error("unsupported"); process.exit(2);
+`);
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
+  const env = {
+    ...process.env,
+    PATH: `${fake.dir}:${process.env.PATH}`,
+    CLAUDE_COMPANION_STATE_ROOT: stateRoot,
+    CODEX_THREAD_ID: "thread-resume-gate"
+  };
+  const run = (args) =>
+    spawnSync(process.execPath, [companion.pathname, ...args], { env, cwd: stateRoot, encoding: "utf8" });
+
+  // Nothing to decide yet: the first rescue in a thread just runs.
+  const first = run(["rescue", "diagnose the failure", "--json"]);
+  assert.equal(first.status, 0);
+  assert.equal(JSON.parse(first.stdout).status, "completed");
+
+  // Now a resumable session exists, so an unqualified follow-up must stop.
+  const blocked = run(["rescue", "keep going", "--json"]);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /resumable Claude session/);
+  assert.match(blocked.stderr, /--resume or --fresh/);
+
+  // And the helper says so before you call rescue at all.
+  const candidate = JSON.parse(run(["resume-candidate", "--json"]).stdout);
+  assert.equal(candidate.available, true);
+  assert.equal(candidate.requiresConfirmation, true);
+
+  // Either explicit answer unblocks it.
+  assert.equal(run(["rescue", "--fresh", "keep going", "--json"]).status, 0);
+  assert.equal(run(["rescue", "--resume", "keep going", "--json"]).status, 0);
+
+  // advise and do are not gated.
+  assert.equal(run(["advise", "quick question", "--json"]).status, 0);
+  assert.equal(run(["do", "a prepared task", "--json"]).status, 0);
+});
+
 test("CLAUDE_COMPANION_EFFORT overrides the default effort", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);

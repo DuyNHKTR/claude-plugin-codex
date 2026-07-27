@@ -23,7 +23,7 @@ Canonical forms:
 $claude setup
 $claude advise <question>
 $claude do [--background] [--write] [--model sonnet|opus] <prepared task>
-$claude rescue [--background] [--write] [--resume] [--model sonnet|opus] <task>
+$claude rescue [--background] [--write] [--resume|--fresh] [--model sonnet|opus] <task>
 $claude review [--base <ref>]
 $claude adversarial-review [--base <ref>] [focus]
 $claude monitor [job-id]
@@ -91,8 +91,13 @@ commands. The guaranteed Codex surface is the `$claude` skill mention.
   Claude-side choice for tasks you would not hand to a junior agent.
 - Foreground work runs to completion under the foreground timeout. Keep tasks
   scoped; narrow the task rather than expecting a turn budget to bound it.
-- Do not auto-resume a Claude job when the companion says explicit selection
-  is required.
+- Never decide resume-vs-fresh on the user's behalf. If this Codex thread
+  already has a resumable Claude session, `rescue` refuses to run until you
+  pass `--resume` or `--fresh`. When it refuses, ask the user which they want
+  in plain language, wait for the answer, then rerun with that flag. Pass
+  `--resume` when they say continue, `--fresh` when they want a clean session.
+  If the user already said "continue", "keep going", or "start over", that is
+  the answer -- use it and do not ask again.
 
 ## Routing
 
@@ -116,8 +121,9 @@ commands. The guaranteed Codex surface is the `$claude` skill mention.
 - `adversarial-review`: use for challenge reviews, plan attacks, and harness
   checker passes.
 - `status`, `result`, `cancel`: use for managed Claude jobs only.
-- `resume-candidate`: use before follow-up work when the user did not provide a
-  job id and the request sounds like "continue", "resume", or "dig deeper".
+- `resume-candidate`: use before follow-up work to see whether a resumable
+  session exists. `requiresConfirmation: true` means `rescue` will refuse
+  without `--resume` or `--fresh`, so ask the user before calling it.
 
 For long-running work, prefer:
 

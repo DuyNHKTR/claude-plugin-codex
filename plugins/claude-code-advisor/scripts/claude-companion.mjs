@@ -575,6 +575,7 @@ function runBackground(ctx, kind, prompt, options = {}) {
 function handleTaskCommand(argv, kind) {
   const { options, positionals } = parseArgs(argv);
   const ctx = currentContext(options);
+  assertResumeDecision(ctx, kind, options);
   const prompt = positionals.join(" ").trim();
   const job = options.background
     ? runBackground(ctx, kind, prompt, options)
@@ -592,6 +593,45 @@ function handleTaskCommand(argv, kind) {
       output: job.result ?? job.stdout ?? ""
     },
     options.json
+  );
+}
+
+/**
+ * Continuing a thread or starting a clean one is the user's call, not ours.
+ *
+ * Codex has no structured picker, so upstream left this to a rule the model was
+ * meant to follow -- and a rule the model can silently skip is not a decision
+ * anyone made. Refuse instead: the caller has to come back with `--resume` or
+ * `--fresh`, which it can only do sensibly after asking. Only `rescue` is
+ * gated; `advise` and `do` stay frictionless, and there is nothing to decide
+ * unless this thread already has a resumable Claude session.
+ */
+function assertResumeDecision(ctx, kind, options) {
+  if (kind !== "rescue" || options.resume || options.fresh) {
+    return;
+  }
+  let candidate = null;
+  try {
+    candidate = selectResumeCandidate(ctx.state.jobs, process.env, {
+      resume: true,
+      write: Boolean(options.write)
+    });
+  } catch {
+    // Not resumable for this call (e.g. a write-capable session from a
+    // read-only command). Nothing to decide.
+    return;
+  }
+  if (!candidate) {
+    return;
+  }
+  throw new Error(
+    [
+      `This thread has a resumable Claude session from job ${candidate.id}` +
+        (candidate.summary ? ` ("${String(candidate.summary).slice(0, 80)}")` : "") +
+        ".",
+      "Ask the user whether to continue that session or start a clean one, then rerun with --resume or --fresh.",
+      "Do not choose on their behalf."
+    ].join(" ")
   );
 }
 
@@ -962,7 +1002,17 @@ function handleResumeCandidate(argv) {
     output({ available: false, error: error.message, candidates: ctx.state.jobs }, options.json);
     return;
   }
-  output({ available: Boolean(candidate), candidate, candidates: candidate ? [] : ctx.state.jobs }, options.json);
+  output(
+    {
+      available: Boolean(candidate),
+      // A candidate means `rescue` will refuse until the caller passes --resume
+      // or --fresh, so the user has to be asked first.
+      requiresConfirmation: Boolean(candidate),
+      candidate,
+      candidates: candidate ? [] : ctx.state.jobs
+    },
+    options.json
+  );
 }
 
 function printUsage() {
