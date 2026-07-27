@@ -15,6 +15,59 @@ function makeFakeClaude(scriptBody) {
   return { dir, bin };
 }
 
+/**
+ * Background jobs are detached processes writing a stream-json transcript, so
+ * a fake cannot report anything through its exit code -- nobody is waiting on
+ * it. Fakes record what they saw to a file instead, and tests poll for it.
+ */
+function waitForFile(filePath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const text = fs.readFileSync(filePath, "utf8");
+      if (text.trim()) {
+        return text;
+      }
+    }
+    spawnSync(process.execPath, ["-e", "setTimeout(()=>{},25)"]);
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+/** Poll `result` until the detached job reports a terminal status. */
+function pollJob(companionUrl, jobId, env, cwd, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = JSON.parse(
+      execFileSync(process.execPath, [companionUrl.pathname, "result", jobId, "--json"], { env, cwd, encoding: "utf8" })
+    );
+    if (last.job.status !== "running") {
+      return last;
+    }
+    spawnSync(process.execPath, ["-e", "setTimeout(()=>{},25)"]);
+  }
+  throw new Error(`Job ${jobId} never reached a terminal status. Last: ${JSON.stringify(last)}`);
+}
+
+function streamJsonEvents({ sessionId = "sess-1", progress = [], result = null, isError = false }) {
+  const lines = progress.map((text) =>
+    JSON.stringify({ type: "assistant", session_id: sessionId, message: { content: [{ type: "text", text }] } })
+  );
+  if (result !== null) {
+    lines.push(
+      JSON.stringify({
+        type: "result",
+        subtype: isError ? "error_during_execution" : "success",
+        is_error: isError,
+        session_id: sessionId,
+        result
+      })
+    );
+  }
+  return lines;
+}
+
 function makeFakeClaudeExpectingMaxTurns(expected) {
   return makeFakeClaude(`
 const args = process.argv.slice(2);
@@ -91,16 +144,16 @@ console.error("unsupported"); process.exit(2);
   assert.equal(JSON.parse(result).job.id, payload.jobId);
 });
 
-test("background advise stores Claude session id and cancel calls claude stop", () => {
-  const stopLog = path.join(os.tmpdir(), `fake-stop-${Date.now()}.log`);
+test("background advise owns the session id and reports the final result", () => {
   const fake = makeFakeClaude(`
-const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("2.1.132 (Claude Code)"); process.exit(0); }
-if (args[0] === "--bg") { console.log("backgrounded · bg123 (idle - send a prompt to start)"); process.exit(0); }
-if (args[0] === "logs") { console.log("latest output"); process.exit(0); }
-if (args[0] === "stop") { fs.writeFileSync(${JSON.stringify(stopLog)}, args[1]); console.log("stopped " + args[1]); process.exit(0); }
-if (args[0] === "agents") { console.log("11 active agents"); process.exit(0); }
+if (args.includes("-p")) {
+  const sessionId = args[args.indexOf("--session-id") + 1];
+  ${JSON.stringify(streamJsonEvents({ sessionId: "__SID__", progress: ["working on it"], result: "the answer" }))}
+    .forEach((line) => console.log(line.split("__SID__").join(sessionId)));
+  process.exit(0);
+}
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
@@ -113,25 +166,58 @@ console.error("unsupported"); process.exit(2);
   const payload = JSON.parse(stdout);
 
   assert.equal(payload.status, "running");
-  assert.equal(payload.claudeSessionId, "bg123");
+  // The id is chosen before launch, so it is a real UUID rather than whatever
+  // a launch banner happened to print.
+  assert.match(payload.claudeSessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-/);
 
-  const cancel = execFileSync(process.execPath, [companion.pathname, "cancel", payload.jobId, "--json"], {
-    env,
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  assert.equal(JSON.parse(cancel).status, "cancelled");
-  assert.equal(fs.readFileSync(stopLog, "utf8"), "bg123");
+  const stored = pollJob(companion, payload.jobId, env, stateRoot);
+  assert.equal(stored.job.status, "completed");
+  // The reported answer is the terminal result event, not the last progress
+  // line and not scraped terminal output.
+  assert.equal(stored.result, "the answer");
+  assert.equal(stored.job.lastMeaningfulOutput, "working on it");
+});
 
-  const result = execFileSync(process.execPath, [companion.pathname, "result", payload.jobId, "--json"], {
-    env,
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  const stored = JSON.parse(result);
-  assert.equal(stored.job.status, "cancelled");
-  assert.equal(stored.result, "latest output");
-  assert.equal(stored.job.lastMeaningfulOutput, "latest output");
+test("cancelling a background job stops the process we started", () => {
+  const fake = makeFakeClaude(`
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("2.1.132 (Claude Code)"); process.exit(0); }
+if (args.includes("-p")) {
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "still working" }] } }));
+  setInterval(() => {}, 1000);
+  return;
+}
+console.error("unsupported"); process.exit(2);
+`);
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
+  const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
+  const payload = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "advise", "--background", "keep going", "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
+  assert.equal(payload.status, "running");
+
+  const cancel = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "cancel", payload.jobId, "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
+  assert.equal(cancel.status, "cancelled");
+
+  const status = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "status", payload.jobId, "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
+  assert.equal(status.job.status, "cancelled");
+  assert.equal(status.live.active, false);
 });
 
 test("review defaults to a single Claude turn", () => {
@@ -159,13 +245,16 @@ console.error("unsupported"); process.exit(2);
   assert.equal(payload.status, "completed");
 });
 
-test("monitor polls Claude logs and active agent state", () => {
+test("monitor reports progress from a running job's transcript", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("2.1.132 (Claude Code)"); process.exit(0); }
-if (args[0] === "--bg") { console.log("backgrounded · bg123 (idle - send a prompt to start)"); process.exit(0); }
-if (args[0] === "logs") { console.log("\\u001b7\\u001b[31mprogress: still working\\u001b[39m\\u001b8"); process.exit(0); }
-if (args[0] === "agents") { console.log("bg123 running"); process.exit(0); }
+if (args.includes("-p")) {
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "progress: still working" }] } }));
+  // Stay alive without a terminal result event: the job is mid-flight.
+  setInterval(() => {}, 1000);
+  return;
+}
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
@@ -176,6 +265,7 @@ console.error("unsupported"); process.exit(2);
     encoding: "utf8"
   });
   const job = JSON.parse(launched);
+  waitForFile(job.transcriptPath);
   const watched = execFileSync(
     process.execPath,
     [companion.pathname, "monitor", job.jobId, "--interval-ms", "1", "--max-checks", "2", "--json"],
@@ -187,30 +277,22 @@ console.error("unsupported"); process.exit(2);
   assert.equal(snapshots[0].active, true);
   assert.equal(snapshots[0].logs.output, "progress: still working");
 
-  const result = execFileSync(process.execPath, [companion.pathname, "result", job.jobId, "--json"], {
+  execFileSync(process.execPath, [companion.pathname, "cancel", job.jobId, "--json"], {
     env,
     cwd: stateRoot,
     encoding: "utf8"
   });
-  const stored = JSON.parse(result);
-  assert.equal(stored.result, "progress: still working");
-  assert.equal(stored.job.lastMonitorSnapshot.summary.lastMeaningfulLine, "progress: still working");
 });
 
 test("monitor summarizes meaningful progress and stale repeated logs", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("2.1.132 (Claude Code)"); process.exit(0); }
-if (args[0] === "--bg") { console.log("backgrounded · bg123 (idle - send a prompt to start)"); process.exit(0); }
-if (args[0] === "logs") {
-  console.log("Claude Code");
-  console.log("✻ Thinking with xhigh effort");
-  console.log("❯");
-  console.log("progress: compiling tests");
-  console.log("Zigzagging…");
-  process.exit(0);
+if (args.includes("-p")) {
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "progress: compiling tests" }] } }));
+  setInterval(() => {}, 1000);
+  return;
 }
-if (args[0] === "agents") { console.log("bg123 running"); process.exit(0); }
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
@@ -221,6 +303,7 @@ console.error("unsupported"); process.exit(2);
     encoding: "utf8"
   });
   const job = JSON.parse(launched);
+  waitForFile(job.transcriptPath);
   const watched = execFileSync(
     process.execPath,
     [
@@ -252,60 +335,74 @@ console.error("unsupported"); process.exit(2);
     { env, cwd: stateRoot, encoding: "utf8" }
   );
   assert.match(human, /Last meaningful output: progress: compiling tests/);
-  assert.doesNotMatch(human, /Thinking with xhigh effort/);
+
+  execFileSync(process.execPath, [companion.pathname, "cancel", job.jobId, "--json"], {
+    env,
+    cwd: stateRoot,
+    encoding: "utf8"
+  });
 });
 
-test("monitor treats cooked Claude background logs as completed and extracts the answer", () => {
+test("a finished background job reports completed and yields the result event", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
-if (args[0] === "--bg") { console.log("backgrounded · bg123 (idle - send a prompt to start)"); process.exit(0); }
-if (args[0] === "logs") {
-  console.log("Claude Codev2.1.132");
-  console.log("Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.");
-  console.log("at refresh (internal:util/colors:18:31)");
-  console.log("at loadAssertionError (node:assert:28:96)");
-  console.log("▝▜█████▛▘Opus 4.7 with xhigh effort");
-  console.log("▘▘ ▝▝  ~/Documents/GitHub/claude-plugin-codex");
-  console.log("❯ Return exactly PASS.");
-  console.log("✳Hyperspacing…");
-  console.log("Honking…2");
-  console.log("Whisking…2");
-  console.log("⏺PASS");
-  console.log("✻Cogitated for 6s");
-  console.log("❯");
+if (args.includes("-p")) {
+  ${JSON.stringify(streamJsonEvents({ progress: ["thinking out loud"], result: "PASS" }))}
+    .forEach((line) => console.log(line));
   process.exit(0);
 }
-if (args[0] === "agents") { console.log("11 active agents"); process.exit(0); }
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
-  const launched = execFileSync(process.execPath, [companion.pathname, "advise", "--background", "check architecture", "--json"], {
-    env,
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  const job = JSON.parse(launched);
-  const watched = execFileSync(process.execPath, [companion.pathname, "monitor", job.jobId, "--json"], {
-    env,
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  const snapshot = JSON.parse(watched.trim());
+  const job = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "advise", "--background", "check architecture", "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
+  const stored = pollJob(companion, job.jobId, env, stateRoot);
 
+  assert.equal(stored.job.status, "completed");
+  assert.equal(stored.result, "PASS");
+
+  const snapshot = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "monitor", job.jobId, "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    }).trim()
+  );
   assert.equal(snapshot.active, false);
   assert.equal(snapshot.completed, true);
   assert.equal(snapshot.summary.state, "inactive");
-  assert.equal(snapshot.summary.lastMeaningfulLine, "PASS");
+});
 
-  const result = execFileSync(process.execPath, [companion.pathname, "result", job.jobId, "--json"], {
-    env,
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  const stored = JSON.parse(result);
-  assert.equal(stored.job.status, "completed");
-  assert.equal(stored.result, "PASS");
+test("a background job whose process dies without a result is reported failed", () => {
+  const fake = makeFakeClaude(`
+const args = process.argv.slice(2);
+if (args.includes("-p")) {
+  console.error("claude exploded");
+  process.exit(3);
+}
+console.error("unsupported"); process.exit(2);
+`);
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
+  const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
+  const job = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "advise", "--background", "check architecture", "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
+  const stored = pollJob(companion, job.jobId, env, stateRoot);
+
+  // Silence must not read as success: no result event plus a dead process is a
+  // failure, and stderr is what explains it.
+  assert.equal(stored.job.status, "failed");
+  assert.match(stored.job.stderr, /claude exploded/);
 });
 
 test("foreground advise defaults to a larger turn budget", () => {
@@ -419,27 +516,25 @@ console.error("unsupported"); process.exit(2);
 test("background advise defaults to xhigh effort", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
-if (args[0] === "--bg") {
-  const index = args.indexOf("--effort");
-  if (args[index + 1] !== "xhigh") {
-    console.error("expected --effort xhigh, got " + args[index + 1]);
-    process.exit(2);
-  }
-  console.log("backgrounded · bg123 (idle - send a prompt to start)");
+if (args.includes("-p")) {
+  const effort = args[args.indexOf("--effort") + 1];
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "effort=" + effort }));
   process.exit(0);
 }
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
-  const stdout = execFileSync(process.execPath, [companion.pathname, "advise", "--background", "check architecture", "--json"], {
-    env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
-    cwd: stateRoot,
-    encoding: "utf8"
-  });
-  const payload = JSON.parse(stdout);
+  const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
+  const payload = JSON.parse(
+    execFileSync(process.execPath, [companion.pathname, "advise", "--background", "check architecture", "--json"], {
+      env,
+      cwd: stateRoot,
+      encoding: "utf8"
+    })
+  );
 
   assert.equal(payload.status, "running");
-  assert.equal(payload.claudeSessionId, "bg123");
+  assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "effort=xhigh");
 });
 
 test("background advise refuses project MCP config unless explicitly allowed", () => {
@@ -492,31 +587,27 @@ console.error("unsupported"); process.exit(2);
 test("background advise allows project MCP only with explicit opt-in", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
-if (args[0] === "--bg") {
-  if (args.includes("--mcp-config") || args.includes("--strict-mcp-config")) {
-    console.error("expected explicit MCP opt-in to avoid empty strict config");
-    process.exit(2);
-  }
-  console.log("backgrounded · bg123 (idle - send a prompt to start)");
+if (args.includes("-p")) {
+  const strict = args.includes("--mcp-config") || args.includes("--strict-mcp-config");
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "strict=" + strict }));
   process.exit(0);
 }
 console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   fs.writeFileSync(path.join(stateRoot, ".mcp.json"), '{"mcpServers":{"playwright":{}}}\n', "utf8");
-  const stdout = execFileSync(
-    process.execPath,
-    [companion.pathname, "advise", "--background", "--allow-mcp", "check architecture", "--json"],
-    {
-      env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
-      cwd: stateRoot,
-      encoding: "utf8"
-    }
+  const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
+  const payload = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [companion.pathname, "advise", "--background", "--allow-mcp", "check architecture", "--json"],
+      { env, cwd: stateRoot, encoding: "utf8" }
+    )
   );
-  const payload = JSON.parse(stdout);
 
   assert.equal(payload.status, "running");
-  assert.equal(payload.claudeSessionId, "bg123");
+  // Explicit opt-in must not be overwritten by the empty strict config.
+  assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "strict=false");
 });
 
 test("read-only do defaults to local read-only tools without WebFetch", () => {
@@ -548,8 +639,9 @@ console.error("unsupported"); process.exit(2);
 test("foreground advise falls back to background on timeout", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
-if (args[0] === "--bg") {
-  console.log("backgrounded · bg123 (idle - send a prompt to start)");
+if (args.includes("--output-format") && args[args.indexOf("--output-format") + 1] === "stream-json") {
+  // The background retry after the foreground timeout.
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "recovered" }));
   process.exit(0);
 }
 if (args.includes("-p")) {
@@ -570,7 +662,7 @@ if (args.includes("-p")) {
   const payload = JSON.parse(stdout);
 
   assert.equal(payload.status, "running");
-  assert.equal(payload.claudeSessionId, "bg123");
+  assert.match(payload.claudeSessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-/);
   assert.match(payload.output, /Foreground Claude timed out/);
 
   const status = execFileSync(process.execPath, [companion.pathname, "status", payload.jobId, "--json"], {

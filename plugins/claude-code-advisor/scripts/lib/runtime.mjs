@@ -177,6 +177,10 @@ export function buildClaudeArgs(options) {
   }
   args.push("-p", prompt);
   args.push("--output-format", outputFormat);
+  if (outputFormat === "stream-json") {
+    // Claude rejects stream-json under --print without this.
+    args.push("--verbose");
+  }
   args.push("--max-turns", String(maxTurns));
   if (model) {
     args.push("--model", model);
@@ -241,6 +245,61 @@ export function parseBackgroundLaunch(stdout) {
 
 export function newSessionId() {
   return randomUUID();
+}
+
+/**
+ * Read an in-progress or finished `--output-format stream-json` transcript.
+ *
+ * Background jobs write this file as they run, so it is routinely parsed while
+ * half-written: the trailing line may be truncated. Skip anything that does not
+ * parse rather than failing the whole read. The terminal `result` event is what
+ * marks the job finished -- its absence means still running, not failed.
+ */
+export function parseStreamJson(raw) {
+  const progress = [];
+  let terminal = null;
+  let sessionId = null;
+
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const text = line.trim();
+    if (!text) {
+      continue;
+    }
+    let event;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!event || typeof event !== "object") {
+      continue;
+    }
+    if (typeof event.session_id === "string") {
+      sessionId = event.session_id;
+    }
+    if (event.type === "assistant" && Array.isArray(event.message?.content)) {
+      for (const part of event.message.content) {
+        if (part?.type === "text" && String(part.text || "").trim()) {
+          progress.push(String(part.text).trim());
+        } else if (part?.type === "tool_use" && part.name) {
+          progress.push(`[${part.name}]`);
+        }
+      }
+    } else if (event.type === "result") {
+      terminal = event;
+    }
+  }
+
+  const failed = Boolean(terminal) && (terminal.is_error === true || terminal.subtype !== "success");
+  return {
+    done: Boolean(terminal),
+    ok: Boolean(terminal) && !failed,
+    result: typeof terminal?.result === "string" ? terminal.result : "",
+    error: failed ? String(terminal.result ?? terminal.subtype ?? "Claude reported an error.") : null,
+    sessionId,
+    progress,
+    lastProgress: progress.at(-1) ?? null
+  };
 }
 
 export function parseAgentsJson(raw) {

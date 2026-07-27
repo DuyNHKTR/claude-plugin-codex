@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
 import {
   agentStateForSession,
-  buildBackgroundArgs,
   buildClaudeArgs,
   buildReviewPrompt,
   generateJobId,
@@ -15,9 +14,8 @@ import {
   newSessionId,
   parseAgentsJson,
   parseClaudeJsonResult,
-  parseBackgroundLaunch,
+  parseStreamJson,
   renderHuman,
-  resolveBackgroundSessionId,
   resolveStateDir,
   resolveStateRoot,
   resolveWorkspaceIndexDir,
@@ -225,8 +223,39 @@ function runClaude(args, options = {}) {
   };
 }
 
-function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function jobTranscriptPath(ctx, jobId) {
+  return path.join(ctx.stateDir, "jobs", `${jobId}.stream.jsonl`);
+}
+
+function jobStderrPath(ctx, jobId) {
+  return path.join(ctx.stateDir, "jobs", `${jobId}.stderr.log`);
+}
+
+function readFileOrEmpty(filePath) {
+  if (!filePath) {
+    return "";
+  }
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Signal 0 tests for existence without delivering anything. EPERM means the
+ * process exists but belongs to someone else, which still counts as alive.
+ */
+function processAlive(pid) {
+  if (!pid) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
 }
 
 function listClaudeAgents(ctx, options = {}) {
@@ -486,54 +515,77 @@ function runForeground(ctx, kind, prompt, options = {}) {
   });
 }
 
+/**
+ * Run Claude in the background as a detached `--print` process writing a
+ * stream-json transcript we own.
+ *
+ * `claude --bg` was the obvious choice and is the wrong one here: it manages
+ * its own session id and only prints a short handle that `--resume` rejects,
+ * it holds the session so follow-ups have to fork, and its output has to be
+ * scraped back out of rendered terminal frames. Owning the process instead
+ * means the session id is known before launch, the transcript is structured,
+ * and completion is a fact in the file rather than a guess about a TUI.
+ */
 function runBackground(ctx, kind, prompt, options = {}) {
-  if (ctx.state.capabilities && !ctx.state.capabilities.background) {
-    throw new Error("Claude background mode is unavailable. Run foreground or rerun setup after upgrading Claude Code.");
-  }
   assertBackgroundMcpSafe(ctx, options);
   const job = createJob(ctx, kind, { write: options.write, summary: prompt.slice(0, 100) });
-  const args = buildBackgroundArgs({
-    prompt,
-    name: `codex-${job.id}`,
+  ctx.state = persistContext(ctx, upsertJob(ctx.state, job));
+  const resume = options.resume
+    ? selectResumeCandidate(ctx.state.jobs.filter((item) => item.id !== job.id), process.env, options)
+    : null;
+  const forkSession = needsSessionFork(ctx, resume?.claudeSessionId, options);
+  const claudeSessionId = resume?.claudeSessionId && !forkSession ? resume.claudeSessionId : newSessionId();
+  const args = buildClaudeArgs({
     mode: kind,
+    prompt,
+    outputFormat: "stream-json",
+    maxTurns: Number(options.maxTurns || DEFAULT_TASK_MAX_TURNS),
     write: Boolean(options.write),
+    resumeSessionId: resume?.claudeSessionId ?? null,
+    sessionId: claudeSessionId,
+    forkSession,
     model: options.model || null,
     effort: options.effort || DEFAULT_CLAUDE_EFFORT,
     allowMcp: Boolean(options["allow-mcp"]),
     allowWeb: Boolean(options["allow-web"])
   });
-  const result = runClaude(args, { cwd: ctx.cwd, timeoutMs: Number(options.timeoutMs || 30000) });
-  if (result.status !== 0) {
-    throw new Error(result.stderr || result.stdout || "Claude background launch failed.");
-  }
-  const handle = parseBackgroundLaunch(result.stdout);
-  if (!handle) {
-    throw new Error(`Could not parse Claude background session id from output:\n${result.stdout}`);
-  }
-  // The banner only carries a short handle; --resume needs the full UUID.
-  // The agent may not be registered the instant the launch returns, and losing
-  // this race silently stores an unresumable id, so retry briefly.
-  let resolvedSessionId = null;
-  for (let attempt = 0; attempt < 4 && !resolvedSessionId; attempt += 1) {
-    if (attempt > 0) {
-      sleepMs(250);
-    }
-    resolvedSessionId = resolveBackgroundSessionId(listClaudeAgents(ctx, options), {
-      name: `codex-${job.id}`,
-      handle
+
+  const transcriptPath = jobTranscriptPath(ctx, job.id);
+  const stderrPath = jobStderrPath(ctx, job.id);
+  fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+  const outFd = fs.openSync(transcriptPath, "w");
+  const errFd = fs.openSync(stderrPath, "w");
+  let child;
+  try {
+    const env = { ...process.env, NO_COLOR: "1" };
+    delete env.FORCE_COLOR;
+    child = spawn("claude", args, {
+      cwd: ctx.cwd,
+      env,
+      detached: true,
+      stdio: ["ignore", outFd, errFd]
     });
+    child.unref();
+  } finally {
+    fs.closeSync(outFd);
+    fs.closeSync(errFd);
   }
-  const claudeSessionId = resolvedSessionId ?? handle;
-  const next = completeJob(ctx, job, {
+  if (!child.pid) {
+    throw new Error("Could not start the background Claude process.");
+  }
+
+  return completeJob(ctx, job, {
     status: "running",
-    claudeAgentHandle: handle,
     claudeSessionId,
-    stdout: result.stdout,
-    result: options.fallbackMessage ? `${options.fallbackMessage}\nClaude session: ${claudeSessionId}` : result.stdout.trim(),
+    pid: child.pid,
+    transcriptPath,
+    stderrPath,
+    result: options.fallbackMessage
+      ? `${options.fallbackMessage}\nClaude session: ${claudeSessionId}`
+      : `Background job ${job.id} started as Claude session ${claudeSessionId}.`,
     fallbackFromJobId: options.fallbackFromJobId || null,
     fallbackReason: options.fallbackReason || null
   });
-  return next;
 }
 
 function handleTaskCommand(argv, kind) {
@@ -553,6 +605,7 @@ function handleTaskCommand(argv, kind) {
       jobId: job.id,
       status: job.status,
       claudeSessionId: job.claudeSessionId ?? null,
+      transcriptPath: job.transcriptPath ?? null,
       output: job.result ?? job.stdout ?? ""
     },
     options.json
@@ -633,6 +686,9 @@ function readLiveStatus(job, options = {}) {
       job
     };
   }
+  if (job.transcriptPath) {
+    return readTranscriptStatus(job);
+  }
   const timeoutMs = Number(options["timeout-ms"] || 10000);
   const logHandle = job.claudeAgentHandle || job.claudeSessionId;
   const logs = runClaude(["logs", logHandle], { timeoutMs });
@@ -661,6 +717,40 @@ function readLiveStatus(job, options = {}) {
     agents: {
       available: agents.status === 0,
       output: agentsOutput.trim()
+    }
+  };
+}
+
+/**
+ * Status for a job we launched ourselves. The transcript is the source of
+ * truth: a terminal `result` event means finished, and its absence with a dead
+ * process means the run died before reporting -- which stderr usually explains.
+ */
+function readTranscriptStatus(job) {
+  const transcript = parseStreamJson(readFileOrEmpty(job.transcriptPath));
+  const alive = processAlive(job.pid);
+  const stderr = readFileOrEmpty(job.stderrPath).trim();
+  const died = !transcript.done && !alive;
+  const meaningfulOutput = transcript.progress.join("\n");
+
+  return {
+    checkedAt: new Date().toISOString(),
+    jobId: job.id,
+    claudeSessionId: job.claudeSessionId,
+    active: !transcript.done && alive,
+    completed: transcript.done,
+    available: true,
+    exitedWithoutResult: died,
+    error: transcript.error ?? (died ? stderr || "Claude exited before reporting a result." : null),
+    finalResult: transcript.done ? transcript.result : null,
+    logs: {
+      available: true,
+      output: meaningfulOutput,
+      meaningfulOutput
+    },
+    agents: {
+      available: true,
+      output: alive ? `pid ${job.pid} running` : `pid ${job.pid} not running`
     }
   };
 }
@@ -733,12 +823,27 @@ function persistMonitorSnapshot(ctx, job, snapshot) {
       agentsAvailable: Boolean(snapshot.agents?.available)
     }
   };
-  if (snapshot.completed) {
-    patch.status = "completed";
+  // Never relabel a job that already settled. A cancelled run looks exactly
+  // like a crashed one from the outside -- dead process, no result event -- and
+  // reporting it as "failed" would misattribute the user's own decision.
+  if (!job.status || job.status === "running" || job.status === "queued") {
+    if (snapshot.completed) {
+      patch.status = snapshot.error ? "failed" : "completed";
+    } else if (snapshot.exitedWithoutResult) {
+      patch.status = "failed";
+    }
+  }
+  if (snapshot.error) {
+    patch.stderr = snapshot.error;
   }
   if (meaningfulOutput) {
     patch.lastMeaningfulOutput = meaningfulOutput;
     patch.result = meaningfulOutput;
+  }
+  // Once the run reports a result, that is the answer -- not the last thing it
+  // happened to say on the way there.
+  if (typeof snapshot.finalResult === "string" && snapshot.finalResult.trim()) {
+    patch.result = snapshot.finalResult.trim();
   }
   return completeJob(ctx, job, patch);
 }
@@ -816,7 +921,17 @@ function handleResult(argv) {
   if (!job) {
     throw new Error("No Claude job found.");
   }
-  output({ job, result: job.result ?? job.stdout ?? "" }, options.json);
+  // Refresh from the transcript first, so a job that finished since the last
+  // check reports its answer instead of the launch acknowledgement.
+  let latest = job;
+  if (job.transcriptPath && job.status === "running") {
+    try {
+      latest = persistMonitorSnapshot(ctx, job, summarizeLiveStatus(readLiveStatus(job, options), {}, options));
+    } catch {
+      latest = job;
+    }
+  }
+  output({ job: latest, result: latest.result ?? latest.stdout ?? "" }, options.json);
 }
 
 function handleCancel(argv) {
@@ -834,7 +949,23 @@ function handleCancel(argv) {
     } catch {
       latest = job;
     }
-    runClaude(["stop", job.claudeSessionId], { timeoutMs: Number(options["timeout-ms"] || 10000) });
+    if (job.transcriptPath) {
+      // We own this process, so stop it directly. Kill the group the detached
+      // spawn created, otherwise Claude's own children outlive the request.
+      if (processAlive(job.pid)) {
+        try {
+          process.kill(-job.pid, "SIGTERM");
+        } catch {
+          try {
+            process.kill(job.pid, "SIGTERM");
+          } catch {
+            // Already gone between the liveness check and the signal.
+          }
+        }
+      }
+    } else {
+      runClaude(["stop", job.claudeSessionId], { timeoutMs: Number(options["timeout-ms"] || 10000) });
+    }
   }
   const cancelled = completeJob(ctx, latest, { status: "cancelled" });
   output({ jobId: cancelled.id, status: "cancelled" }, options.json);
