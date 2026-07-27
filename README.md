@@ -1,11 +1,21 @@
 # claude-plugin-codex
 
+> **Fork notice.** This is a fork of
+> [yanchuk/claude-plugin-codex](https://github.com/yanchuk/claude-plugin-codex)
+> carrying fixes for session resume against Claude Code 2.1.220, where it was
+> wired up but non-functional end to end: foreground runs never recorded a
+> session id, background runs recorded a short handle where `--resume` needs a
+> UUID, sessions owned by a background agent were never forked, and background
+> jobs never reached a terminal status. See commit
+> [`36d619d`](https://github.com/DuyNHKTR/claude-plugin-codex/commit/36d619d)
+> for the details. Everything else is upstream's.
+
 ## Install
 
-Add the public marketplace:
+Add the marketplace:
 
 ```bash
-codex plugin marketplace add yanchuk/claude-plugin-codex
+codex plugin marketplace add DuyNHKTR/claude-plugin-codex
 ```
 
 Then open Codex's plugin directory, find `Claude Plugin Codex`, and install
