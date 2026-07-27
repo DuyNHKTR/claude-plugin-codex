@@ -78,8 +78,9 @@ commands. The guaranteed Codex surface is the `$claude` skill mention.
 - Do not pass `--model sonnet` for advice, review, adversarial-review, rescue,
   or monitor work unless the user explicitly asks for Sonnet. Let Claude Code
   use the user's configured default model.
-- Pass `--effort xhigh` for advice, review, adversarial-review, rescue, and
-  background jobs unless the user explicitly asks for another effort.
+- Do not pass `--effort` either. Claude Code applies the user's configured
+  level, the same as for the model. Pass `--effort <level>` only when the user
+  asks for a different one.
 - Sonnet is reserved for explicit junior-agent delegation governed by the
   `tasks-for-sonnet` skill. Never send Sonnet a vague task.
 - Before `$claude do --model sonnet`, load `tasks-for-sonnet` and prepare the
@@ -190,13 +191,13 @@ Stop Conditions:
 Route read-only exploration through:
 
 ```bash
-node "<plugin root>/scripts/claude-companion.mjs" do --background --model sonnet --effort xhigh "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --model sonnet "<prepared task>"
 ```
 
 Route explicit coding work only after the user agrees to write-capable Claude:
 
 ```bash
-node "<plugin root>/scripts/claude-companion.mjs" do --background --write --model sonnet --effort xhigh "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --write --model sonnet "<prepared task>"
 ```
 
 The companion adds strict non-interactive flags automatically. Do not remove or
@@ -226,8 +227,8 @@ absolute paths, constraints, allowed write scope, verification command, and stop
 conditions. Use `--write` only after the user agrees to write-capable Claude.
 
 ```bash
-node "<plugin root>/scripts/claude-companion.mjs" do --background --model opus --effort xhigh "<prepared task>"
-node "<plugin root>/scripts/claude-companion.mjs" do --background --write --model opus --effort xhigh "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --model opus "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --write --model opus "<prepared task>"
 ```
 
 ## Commands
@@ -243,9 +244,9 @@ Examples:
 ```bash
 node "<plugin root>/scripts/claude-companion.mjs" setup --json
 node "<plugin root>/scripts/claude-companion.mjs" adversarial-review --base main --json
-node "<plugin root>/scripts/claude-companion.mjs" advise --background --effort xhigh "<question>"
-node "<plugin root>/scripts/claude-companion.mjs" do --background --model sonnet --effort xhigh "<prepared task>"
-node "<plugin root>/scripts/claude-companion.mjs" do --background --model opus --effort xhigh "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" advise --background "<question>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --model sonnet "<prepared task>"
+node "<plugin root>/scripts/claude-companion.mjs" do --background --model opus "<prepared task>"
 node "<plugin root>/scripts/claude-companion.mjs" monitor <job-id> --interval-ms 30000 --stale-after-ms 120000
 node "<plugin root>/scripts/claude-companion.mjs" status --json
 ```

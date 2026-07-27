@@ -32,7 +32,7 @@ assert.match(skill, /What Must Be True/);
 assert.match(skill, /Mechanical Verification/);
 assert.match(skill, /\$claude monitor/);
 assert.match(skill, /Do not pass `--model sonnet`/);
-assert.match(skill, /`--effort xhigh`/);
+assert.match(skill, /Do not pass `--effort` either/);
 assert.match(skill, /--stale-after-ms 120000/);
 assert.match(skill, /--mcp-config/);
 assert.match(skill, /--no-chrome/);

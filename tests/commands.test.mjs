@@ -471,13 +471,12 @@ console.error("unsupported"); process.exit(2);
   assert.match(payload.output, /Claude could not complete the task/);
 });
 
-test("foreground advise defaults to xhigh effort", () => {
+test("foreground advise leaves effort to Claude Code's own setting", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
-  const index = args.indexOf("--effort");
-  if (args[index + 1] !== "xhigh") {
-    console.error("expected --effort xhigh, got " + args[index + 1]);
+  if (args.includes("--effort")) {
+    console.error("companion overrode the configured effort level");
     process.exit(2);
   }
   console.log("ok");
@@ -497,11 +496,11 @@ console.error("unsupported"); process.exit(2);
   assert.equal(payload.output, "ok");
 });
 
-test("background advise defaults to xhigh effort", () => {
+test("background advise leaves effort to Claude Code's own setting", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
-  const effort = args[args.indexOf("--effort") + 1];
+  const effort = args.includes("--effort") ? args[args.indexOf("--effort") + 1] : "unset";
   console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "effort=" + effort }));
   process.exit(0);
 }
@@ -518,7 +517,7 @@ console.error("unsupported"); process.exit(2);
   );
 
   assert.equal(payload.status, "running");
-  assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "effort=xhigh");
+  assert.equal(pollJob(companion, payload.jobId, env, stateRoot).result, "effort=unset");
 });
 
 test("rescue refuses to guess resume-vs-fresh once a session exists", () => {

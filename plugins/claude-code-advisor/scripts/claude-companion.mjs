@@ -30,9 +30,11 @@ const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_MONITOR_INTERVAL_MS = 30000;
 const DEFAULT_MONITOR_CHECKS = 20;
 const DEFAULT_STALE_AFTER_MS = 120000;
-// Upstream's default. Override per-install with CLAUDE_COMPANION_EFFORT when a
-// project pins a different effort level, rather than passing --effort every call.
-const DEFAULT_CLAUDE_EFFORT = process.env.CLAUDE_COMPANION_EFFORT || "xhigh";
+// Unset by default, so Claude Code's own `effortLevel` setting applies -- the
+// same deference already given to `model`. Passing an effort here would quietly
+// override a level the user configured. CLAUDE_COMPANION_EFFORT pins one when a
+// project genuinely wants to differ, and --effort still wins per call.
+const DEFAULT_CLAUDE_EFFORT = process.env.CLAUDE_COMPANION_EFFORT || null;
 const SUPPORTED_MAJOR = 2;
 
 function parseArgs(argv) {

@@ -19,7 +19,8 @@
 >   2.1.220. It still works, but an unknown flag fails the whole invocation, so
 >   nothing depends on it.
 > - **Effort is configurable.** `CLAUDE_COMPANION_EFFORT` pins the default per
->   install; upstream's `xhigh` remains the default.
+>   install. Upstream forced `xhigh`, overriding Claude Code's own
+>   `effortLevel`; this fork leaves it unset so that setting applies.
 >
 > Everything else is upstream's.
 
@@ -240,7 +241,7 @@ code reviews from stopping at a `WebFetch` permission prompt.
 
 The plugin does not force Sonnet for advisor, review, adversarial-review, or
 rescue work. It lets Claude Code use your configured default model unless you
-explicitly pass another model. It uses xhigh effort by default for Claude
+explicitly pass another model. It leaves effort to Claude Code's own setting for
 advisor work. Sonnet belongs in junior-agent delegation workflows, not in the
 default advisor path.
 
