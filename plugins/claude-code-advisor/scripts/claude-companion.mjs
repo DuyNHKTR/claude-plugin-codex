@@ -27,8 +27,6 @@ import {
 } from "./lib/runtime.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120000;
-const DEFAULT_TASK_MAX_TURNS = 20;
-const DEFAULT_REVIEW_MAX_TURNS = 1;
 const DEFAULT_MONITOR_INTERVAL_MS = 30000;
 const DEFAULT_MONITOR_CHECKS = 20;
 const DEFAULT_STALE_AFTER_MS = 120000;
@@ -288,22 +286,8 @@ function isTimeoutError(error) {
   return /timed out after \d+ms/i.test(String(error?.message || error || ""));
 }
 
-function isMaxTurnLimitOutput(value) {
-  const text = String(value || "");
-  return /\b(?:hit|reached)\s+(?:the\s+)?max[- ]turns?\b/i.test(text) || /\bmax[- ]turn limit\b/i.test(text);
-}
-
-function resultWithMaxTurnHint(result) {
-  const combined = `${result.stdout || ""}\n${result.stderr || ""}`;
-  if (!isMaxTurnLimitOutput(combined)) {
-    return result.stdout.trim();
-  }
-  return [
-    (result.stdout || result.stderr || "").trim(),
-    "Claude hit the max-turn limit. Rerun with `--max-turns <higher>` or narrow the task."
-  ]
-    .filter(Boolean)
-    .join("\n");
+function failureOutput(result) {
+  return (result.stdout || result.stderr || "").trim();
 }
 
 function commandAvailable(commandArgs) {
@@ -399,7 +383,7 @@ function detectCapabilities() {
   const versionResult = runClaude(["--version"], { timeoutMs: 10000 });
   const version = parseClaudeVersion(versionResult.stdout || versionResult.stderr);
   const auth = runClaude(["auth", "status", "--text"], { timeoutMs: 10000 });
-  const print = commandAvailable(["-p", "Return {}", "--output-format", "text", "--max-turns", "1", "--tools", ""]);
+  const print = commandAvailable(["-p", "Return {}", "--output-format", "text", "--tools", ""]);
   const agents = commandAvailable(["agents", "--help"]);
   const logs = commandAvailable(["logs", "--help"]);
   const stop = commandAvailable(["stop", "--help"]);
@@ -467,7 +451,6 @@ function runForeground(ctx, kind, prompt, options = {}) {
     mode: kind,
     prompt,
     outputFormat: options.outputFormat || "text",
-    maxTurns: Number(options.maxTurns || DEFAULT_TASK_MAX_TURNS),
     write: Boolean(options.write),
     resumeSessionId: resume?.claudeSessionId ?? null,
     sessionId,
@@ -513,7 +496,7 @@ function runForeground(ctx, kind, prompt, options = {}) {
     // A failed run may never have created the session, so do not offer it as a
     // resume candidate; a later --resume would point at nothing.
     claudeSessionId: status === "completed" ? sessionId : null,
-    result: result.status === 0 ? result.stdout.trim() : resultWithMaxTurnHint(result)
+    result: result.status === 0 ? result.stdout.trim() : failureOutput(result)
   });
 }
 
@@ -541,7 +524,6 @@ function runBackground(ctx, kind, prompt, options = {}) {
     mode: kind,
     prompt,
     outputFormat: "stream-json",
-    maxTurns: Number(options.maxTurns || DEFAULT_TASK_MAX_TURNS),
     write: Boolean(options.write),
     resumeSessionId: resume?.claudeSessionId ?? null,
     sessionId: claudeSessionId,
@@ -599,7 +581,6 @@ function handleTaskCommand(argv, kind) {
     : runForeground(ctx, kind, prompt, {
         ...options,
         outputFormat: options["output-format"] || "text",
-        maxTurns: options["max-turns"],
         timeoutMs: options["timeout-ms"]
       });
   output(
@@ -639,7 +620,6 @@ function handleReview(argv, kind) {
   const job = runForeground(ctx, kind, prompt, {
     ...options,
     outputFormat: "json",
-    maxTurns: options["max-turns"] || DEFAULT_REVIEW_MAX_TURNS,
     timeoutMs: options["timeout-ms"]
   });
   if (job.status !== "completed") {
@@ -656,7 +636,6 @@ function handleReview(argv, kind) {
     const retry = runForeground(ctx, kind, `${prompt}\n\nYour previous response was invalid: ${error.message}. Return JSON only.`, {
       ...options,
       outputFormat: "json",
-      maxTurns: 1,
       timeoutMs: options["timeout-ms"]
     });
     claudeJson = parseClaudeJsonResult(retry.stdout);
@@ -991,11 +970,11 @@ function printUsage() {
     [
       "Usage:",
       "  claude-companion setup [--json]",
-      "  claude-companion advise [--background] [--write] [--max-turns <n>] [--effort <level>] [--allow-mcp] [--allow-web] [--no-background-fallback] [prompt]",
-      "  claude-companion do [--background] [--write] [--model <model>] [--max-turns <n>] [--effort <level>] [--allow-mcp] [--allow-web] [prompt]",
-      "  claude-companion rescue [--background] [--write] [--resume] [--model <model>] [--max-turns <n>] [--effort <level>] [--allow-mcp] [--allow-web] [--no-background-fallback] [prompt]",
-      "  claude-companion review [--base <ref>] [--max-turns <n>] [--effort <level>] [--json]",
-      "  claude-companion adversarial-review [--base <ref>] [--max-turns <n>] [--effort <level>] [focus] [--json]",
+      "  claude-companion advise [--background] [--write] [--effort <level>] [--allow-mcp] [--allow-web] [--no-background-fallback] [prompt]",
+      "  claude-companion do [--background] [--write] [--model <model>] [--effort <level>] [--allow-mcp] [--allow-web] [prompt]",
+      "  claude-companion rescue [--background] [--write] [--resume] [--model <model>] [--effort <level>] [--allow-mcp] [--allow-web] [--no-background-fallback] [prompt]",
+      "  claude-companion review [--base <ref>] [--effort <level>] [--json]",
+      "  claude-companion adversarial-review [--base <ref>] [--effort <level>] [focus] [--json]",
       "  claude-companion monitor [job-id] [--interval-ms <ms>] [--max-checks <n>] [--stale-after-ms <ms>] [--json]",
       "  claude-companion status [job-id] [--watch] [--json]",
       "  claude-companion result [job-id] [--json]",

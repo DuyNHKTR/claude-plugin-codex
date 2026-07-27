@@ -68,13 +68,17 @@ function streamJsonEvents({ sessionId = "sess-1", progress = [], result = null, 
   return lines;
 }
 
-function makeFakeClaudeExpectingMaxTurns(expected) {
+/**
+ * `--max-turns` is not in `claude --help` on 2.1.220. It still works, but an
+ * undocumented flag can be withdrawn without notice, and an unknown flag fails
+ * the whole invocation -- so the companion must never send it.
+ */
+function makeFakeClaudeRejectingMaxTurns() {
   return makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
-  const index = args.indexOf("--max-turns");
-  if (args[index + 1] !== ${JSON.stringify(String(expected))}) {
-    console.error("expected --max-turns ${expected}, got " + args[index + 1]);
+  if (args.includes("--max-turns")) {
+    console.error("companion passed the undocumented --max-turns flag");
     process.exit(2);
   }
   console.log("ok");
@@ -220,13 +224,12 @@ console.error("unsupported"); process.exit(2);
   assert.equal(status.live.active, false);
 });
 
-test("review defaults to a single Claude turn", () => {
+test("review does not send --max-turns", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
-  const index = args.indexOf("--max-turns");
-  if (args[index + 1] !== "1") {
-    console.error("expected --max-turns 1, got " + args[index + 1]);
+  if (args.includes("--max-turns")) {
+    console.error("companion passed the undocumented --max-turns flag");
     process.exit(2);
   }
   console.log(JSON.stringify({findings:[]}));
@@ -405,8 +408,8 @@ console.error("unsupported"); process.exit(2);
   assert.match(stored.job.stderr, /claude exploded/);
 });
 
-test("foreground advise defaults to a larger turn budget", () => {
-  const fake = makeFakeClaudeExpectingMaxTurns(20);
+test("foreground advise does not send --max-turns", () => {
+  const fake = makeFakeClaudeRejectingMaxTurns();
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const stdout = execFileSync(process.execPath, [companion.pathname, "advise", "check architecture", "--json"], {
     env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
@@ -419,8 +422,8 @@ test("foreground advise defaults to a larger turn budget", () => {
   assert.equal(payload.output, "ok");
 });
 
-test("foreground do defaults to a larger turn budget", () => {
-  const fake = makeFakeClaudeExpectingMaxTurns(20);
+test("foreground do does not send --max-turns", () => {
+  const fake = makeFakeClaudeRejectingMaxTurns();
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const stdout = execFileSync(process.execPath, [companion.pathname, "do", "inspect local code", "--json"], {
     env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
@@ -433,8 +436,8 @@ test("foreground do defaults to a larger turn budget", () => {
   assert.equal(payload.output, "ok");
 });
 
-test("foreground rescue defaults to a larger turn budget", () => {
-  const fake = makeFakeClaudeExpectingMaxTurns(20);
+test("foreground rescue does not send --max-turns", () => {
+  const fake = makeFakeClaudeRejectingMaxTurns();
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const stdout = execFileSync(process.execPath, [companion.pathname, "rescue", "diagnose the failure", "--json"], {
     env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
@@ -447,29 +450,11 @@ test("foreground rescue defaults to a larger turn budget", () => {
   assert.equal(payload.output, "ok");
 });
 
-test("foreground task max-turn override takes precedence over the default", () => {
-  const fake = makeFakeClaudeExpectingMaxTurns(5);
-  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
-  const stdout = execFileSync(
-    process.execPath,
-    [companion.pathname, "do", "--max-turns", "5", "inspect local code", "--json"],
-    {
-      env: { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot },
-      cwd: stateRoot,
-      encoding: "utf8"
-    }
-  );
-  const payload = JSON.parse(stdout);
-
-  assert.equal(payload.status, "completed");
-  assert.equal(payload.output, "ok");
-});
-
-test("foreground task max-turn failure includes rerun hint", () => {
+test("a failed foreground task surfaces Claude's own error output", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
-  console.error("Claude hit max turns before producing a result.");
+  console.error("Claude could not complete the task.");
   process.exit(1);
 }
 console.error("unsupported"); process.exit(2);
@@ -483,8 +468,7 @@ console.error("unsupported"); process.exit(2);
   const payload = JSON.parse(stdout);
 
   assert.equal(payload.status, "failed");
-  assert.match(payload.output, /Claude hit the max-turn limit/);
-  assert.match(payload.output, /--max-turns <higher>/);
+  assert.match(payload.output, /Claude could not complete the task/);
 });
 
 test("foreground advise defaults to xhigh effort", () => {

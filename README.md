@@ -1,14 +1,27 @@
 # claude-plugin-codex
 
 > **Fork notice.** This is a fork of
-> [yanchuk/claude-plugin-codex](https://github.com/yanchuk/claude-plugin-codex)
-> carrying fixes for session resume against Claude Code 2.1.220, where it was
-> wired up but non-functional end to end: foreground runs never recorded a
-> session id, background runs recorded a short handle where `--resume` needs a
-> UUID, sessions owned by a background agent were never forked, and background
-> jobs never reached a terminal status. See commit
-> [`36d619d`](https://github.com/DuyNHKTR/claude-plugin-codex/commit/36d619d)
-> for the details. Everything else is upstream's.
+> [yanchuk/claude-plugin-codex](https://github.com/yanchuk/claude-plugin-codex),
+> reworked for reliable orchestration against Claude Code 2.1.220. It differs
+> from upstream in four ways:
+>
+> - **Session resume works.** It was wired up but non-functional end to end:
+>   foreground runs never recorded a session id, background runs recorded a
+>   short handle where `--resume` needs a UUID, sessions held by a background
+>   agent were never forked, and background jobs never reached a terminal
+>   status.
+> - **Background jobs are ours.** Instead of driving `claude --bg` and scraping
+>   rendered terminal frames back out of `claude logs`, the companion runs a
+>   detached `--print` process with `--output-format stream-json` and reads the
+>   transcript it owns. `result` returns the answer, completion is a fact
+>   rather than a guess, and no background agent is left registered.
+> - **No undocumented flags.** `--max-turns` is absent from `claude --help` on
+>   2.1.220. It still works, but an unknown flag fails the whole invocation, so
+>   nothing depends on it.
+> - **Effort is configurable.** `CLAUDE_COMPANION_EFFORT` pins the default per
+>   install; upstream's `xhigh` remains the default.
+>
+> Everything else is upstream's.
 
 ## Install
 
@@ -202,11 +215,9 @@ provider reliability, AI runtime paths, or work that needs the same level of
 judgment you would reserve for GPT-5.5. Still prepare a specific task with
 paths, constraints, allowed write scope, verification, and stop conditions.
 
-Foreground `$claude advise`, `$claude do --model opus`, and
-`$claude rescue --model opus` use a larger default turn budget for prepared
-work. Pass `--max-turns <n>` to override it. `$claude review` and
-`$claude adversarial-review` stay tight and structured with a single default
-turn.
+`$claude review` and `$claude adversarial-review` stay tight and structured.
+Prepared task routes run to completion under the foreground timeout, falling
+back to a background job if they exceed it.
 
 Managed Claude jobs ignore inherited MCP server config by default. This keeps
 advisor and rescue runs from blocking on an interactive "enable MCP servers?"
@@ -316,9 +327,8 @@ through the installed skill. Sonnet is used only for this small routing test.
 - Read-only prepared local tasks disable web tools by default. `advise` remains
   web-capable. Use `--allow-web` for `do` or `rescue` only when the task needs
   web access.
-- Foreground prepared task routes use a larger default turn budget than
-  structured review. If Claude reports that it hit the max-turn limit, rerun
-  with `--max-turns <higher>` or narrow the task.
+- A foreground task that exceeds the timeout is relaunched as a background
+  job rather than failing; narrow the task if that keeps happening.
 - `$claude monitor` checks a background job every 30 seconds by default. It
   reads `claude logs` and `claude agents`, filters routine terminal noise, and
   marks repeated output as stale after two minutes.

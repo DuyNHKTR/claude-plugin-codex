@@ -142,7 +142,6 @@ export function buildClaudeArgs(options) {
     mode,
     prompt,
     outputFormat = "text",
-    maxTurns = 3,
     write = false,
     resumeSessionId = null,
     sessionId = null,
@@ -181,7 +180,6 @@ export function buildClaudeArgs(options) {
     // Claude rejects stream-json under --print without this.
     args.push("--verbose");
   }
-  args.push("--max-turns", String(maxTurns));
   if (model) {
     args.push("--model", model);
   }

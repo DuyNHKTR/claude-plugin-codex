@@ -55,11 +55,11 @@ test("buildClaudeArgs enforces read-only review tool restrictions", () => {
     mode: "review",
     prompt: "review this",
     outputFormat: "json",
-    maxTurns: 1,
     write: false
   });
 
   assert.deepEqual(args.slice(0, 2), ["-p", "review this"]);
+  assert.equal(args.includes("--max-turns"), false);
   assert.ok(args.includes("--tools"));
   assert.ok(args.includes(""));
   assert.ok(args.includes("--output-format"));

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 const repoRoot = new URL("..", import.meta.url).pathname;
 const skillMarker = "claude-code-advisor:claude";
 const advisePrompt = [
-  "Use $claude advise --model sonnet --max-turns 1 --timeout-ms 120000 to ask Claude Code to reply with exactly PASS.",
+  "Use $claude advise --model sonnet --timeout-ms 120000 to ask Claude Code to reply with exactly PASS.",
   "Do not modify files.",
   "Return only a concise PASS/FAIL summary with the key command result."
 ].join(" ");
