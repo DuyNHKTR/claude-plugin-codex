@@ -225,6 +225,10 @@ function runClaude(args, options = {}) {
   };
 }
 
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function listClaudeAgents(ctx, options = {}) {
   try {
     const result = runClaude(["agents", "--json"], {
@@ -507,11 +511,19 @@ function runBackground(ctx, kind, prompt, options = {}) {
     throw new Error(`Could not parse Claude background session id from output:\n${result.stdout}`);
   }
   // The banner only carries a short handle; --resume needs the full UUID.
-  const claudeSessionId =
-    resolveBackgroundSessionId(listClaudeAgents(ctx, options), {
+  // The agent may not be registered the instant the launch returns, and losing
+  // this race silently stores an unresumable id, so retry briefly.
+  let resolvedSessionId = null;
+  for (let attempt = 0; attempt < 4 && !resolvedSessionId; attempt += 1) {
+    if (attempt > 0) {
+      sleepMs(250);
+    }
+    resolvedSessionId = resolveBackgroundSessionId(listClaudeAgents(ctx, options), {
       name: `codex-${job.id}`,
       handle
-    }) ?? handle;
+    });
+  }
+  const claudeSessionId = resolvedSessionId ?? handle;
   const next = completeJob(ctx, job, {
     status: "running",
     claudeAgentHandle: handle,

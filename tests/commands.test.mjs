@@ -553,9 +553,12 @@ if (args[0] === "--bg") {
   process.exit(0);
 }
 if (args.includes("-p")) {
+  // Hang so the companion's timeout fires. Falling through to the exit below
+  // would end the process immediately and never exercise the timeout path.
   setTimeout(() => {}, 5000);
+} else {
+  console.error("unsupported"); process.exit(2);
 }
-console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const env = { ...process.env, PATH: `${fake.dir}:${process.env.PATH}`, CLAUDE_COMPANION_STATE_ROOT: stateRoot };
@@ -582,9 +585,11 @@ test("foreground advise can disable timeout background fallback", () => {
   const fake = makeFakeClaude(`
 const args = process.argv.slice(2);
 if (args.includes("-p")) {
+  // Hang so the companion's timeout fires; see the fallback test above.
   setTimeout(() => {}, 5000);
+} else {
+  console.error("unsupported"); process.exit(2);
 }
-console.error("unsupported"); process.exit(2);
 `);
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "claude-state-"));
   const result = spawnSync(
